@@ -220,6 +220,54 @@ def _user(client: jira.client.JIRA, **raw) -> User:
     return User(client._options, client._session, raw={"self": "x", **raw})
 
 
+class _UserSearchServer:
+    """Stand-in for ``JIRA._get_json`` with ``total`` users, of whom every third has the permission.
+
+    ``user/search`` filters first and then cuts the page. For the permission searches,
+    Jira Cloud cuts the page first and then filters, and Data Center from 8.20.7 on
+    ignores ``startAt``.
+    """
+
+    def __init__(self, total: int, is_cloud: bool = True, ignores_start: bool = False):
+        self.users = [{"self": f"http://example.com/{i}"} for i in range(total)]
+        self.is_cloud = is_cloud
+        self.ignores_start = ignores_start
+        self.starts: list[int] = []
+
+    def __call__(self, path, params):
+        start, size = params.get("startAt", 0), min(params["maxResults"], 100)
+        self.starts.append(start)
+        if self.ignores_start:
+            start = 0
+        if path == "user/search":
+            return self.users[start : start + size]
+        if self.is_cloud:
+            return self.users[:1000][start : start + size][2::3]
+        return self.users[2::3][start : start + size]
+
+
+PERMISSION_SEARCHES = [
+    pytest.param(
+        lambda client, **kw: client.search_assignable_users_for_projects(
+            "u", "PRJ", **kw
+        ),
+        id="assignable for projects",
+    ),
+    pytest.param(
+        lambda client, **kw: client.search_assignable_users_for_issues(
+            "u", project="PRJ", **kw
+        ),
+        id="assignable for issues",
+    ),
+    pytest.param(
+        lambda client, **kw: client.search_allowed_users_for_issue(
+            "u", projectKey="PRJ", **kw
+        ),
+        id="allowed for issue",
+    ),
+]
+
+
 @pytest.mark.unit
 class TestUserOffline:
     @pytest.mark.parametrize(
@@ -289,6 +337,77 @@ class TestUserOffline:
             with pytest.raises(error, match=message):
                 client.search_assignable_users_for_projects(**kwargs)
         fetch_pages.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "total, expected_starts",
+        [(0, [0]), (40, [0, 100]), (200, [0, 100, 200]), (250, [0, 100, 200, 300])],
+    )
+    def test_search_users_fetches_all(self, offline_jira, total, expected_starts):
+        server = _UserSearchServer(total)
+        with mock.patch.object(offline_jira, "_get_json", side_effect=server):
+            users = offline_jira.search_users("u", maxResults=False)
+
+        assert [u.raw for u in users] == server.users
+        assert (users.total, users.isLast) == (total, True)
+        assert server.starts == expected_starts
+
+    @pytest.mark.parametrize("search", PERMISSION_SEARCHES)
+    @pytest.mark.parametrize(
+        "deployment_type", ["Cloud", None], ids=["cloud", "get_server_info=False"]
+    )
+    @pytest.mark.parametrize(
+        "total, start_at, batch_size, expected_starts",
+        [
+            (2, 0, 100, range(0, 1000, 100)),
+            (400, 0, 100, range(0, 1000, 100)),
+            (1200, 0, 100, range(0, 1100, 100)),
+            (400, 250, 100, range(250, 1000, 100)),
+            (400, 0, 50, range(0, 1000, 50)),
+            (400, 0, 1000, range(0, 1000, 100)),
+            (400, 0, None, range(0, 1000, 100)),
+        ],
+    )
+    def test_permission_searches_fetch_all_on_cloud(
+        self,
+        offline_jira,
+        search,
+        deployment_type,
+        total,
+        start_at,
+        batch_size,
+        expected_starts,
+    ):
+        """Short and empty pages are not the end before the thousandth user."""
+        offline_jira.deploymentType = deployment_type
+        offline_jira._options["default_batch_size"] = {User: batch_size}
+        server = _UserSearchServer(total)
+        with mock.patch.object(offline_jira, "_get_json", side_effect=server):
+            users = search(offline_jira, startAt=start_at, maxResults=False)
+
+        allowed = [
+            user
+            for start in range(start_at, min(total, 1000), min(batch_size or 100, 100))
+            for user in server.users[start : start + min(batch_size or 100, 100)][2::3]
+        ]
+        assert [u.raw for u in users] == allowed
+        assert server.starts == list(expected_starts)
+
+    @pytest.mark.parametrize("search", PERMISSION_SEARCHES)
+    @pytest.mark.parametrize(
+        "ignores_start, expected_count, expected_starts",
+        [(False, 150, [0, 100, 200]), (True, 100, [0, 100])],
+        ids=["startAt works", "startAt is ignored"],
+    )
+    def test_permission_searches_fetch_all_on_data_center(
+        self, offline_jira, search, ignores_start, expected_count, expected_starts
+    ):
+        offline_jira.deploymentType = "Server"
+        server = _UserSearchServer(450, is_cloud=False, ignores_start=ignores_start)
+        with mock.patch.object(offline_jira, "_get_json", side_effect=server):
+            users = search(offline_jira, maxResults=False)
+
+        assert [u.raw for u in users] == server.users[2::3][:expected_count]
+        assert server.starts == expected_starts
 
     @pytest.mark.parametrize(
         "account_id",

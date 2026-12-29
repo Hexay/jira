@@ -124,6 +124,11 @@ CLOUD_ACCOUNT_ID_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The largest page every Jira answers in full: Data Center cuts user searches off at 100.
+USER_SEARCH_PAGE_SIZE = 100
+# Jira Cloud's user searches only cover the first 1000 users.
+USER_SEARCH_RANGE = 1000
+
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -1165,6 +1170,59 @@ class JIRA:
             start += page_size
             is_last = resource.get("isLast", False)
         return is_last
+
+    def _search_users(
+        self,
+        request_path: str,
+        startAt: int,
+        maxResults: int,
+        params: dict[str, Any],
+        *,
+        cloud_filters_pages: bool = False,
+    ) -> ResultList[User]:
+        """Search users on an end point that answers with a bare array.
+
+        Such an answer has no ``total`` or ``isLast``. If ``maxResults`` evaluates as
+        False, this asks for page after page until one brings no new user. That also
+        ends the search on current Jira Data Center, where some of these end points no
+        longer support ``startAt`` and may send the same users again.
+
+        Args:
+            request_path (str): path in request URL
+            startAt (int): index of the first user to return.
+            maxResults (int): maximum number of users to return, or False for all.
+            params (Dict[str, Any]): Params to be used in all requests.
+            cloud_filters_pages (bool): True if Jira Cloud cuts the page out of the first 1000 users and only then
+              drops those without the permission. A page without a new user is not the end before the 1000th user then.
+              This also applies if the deployment type is unknown (``get_server_info=False``).
+
+        Returns:
+            ResultList[User]
+        """
+        if maxResults:
+            return self._fetch_pages(
+                User, None, request_path, startAt, maxResults, params
+            )
+
+        page_size = min(
+            self._get_batch_size(User) or USER_SEARCH_PAGE_SIZE, USER_SEARCH_PAGE_SIZE
+        )
+        may_be_cloud = self._is_cloud or self.deploymentType is None
+        search_at_least = (
+            USER_SEARCH_RANGE if cloud_filters_pages and may_be_cloud else 0
+        )
+        users: dict[User, None] = {}
+        start = startAt or 0
+        while True:
+            known = len(users)
+            page = self._get_json(
+                request_path, params=_page_params(params, start or None, page_size)
+            )
+            users.update(dict.fromkeys(self._get_items_from_page(User, None, page)))
+            start += page_size
+            if len(users) == known and start >= search_at_least:
+                break
+        return ResultList(users, _maxResults=page_size, _isLast=True)
 
     def _fetch_pages_up_to(
         self,
@@ -4663,7 +4721,7 @@ class JIRA:
             username (Optional[str]): A username to search for (Jira Server/Data Center)
             projectKeys (str): Comma-separated list of project keys to check for issue assignment permissions
             startAt (int): Index of the first user to return (Default: ``0``)
-            maxResults (int): Maximum number of users to return. If maxResults evaluates as False, it will try to get all users in batches. (Default: ``50``)
+            maxResults (int): Maximum number of users to return. If maxResults evaluates as False, it will try to get all users in batches. Jira Cloud only looks at the first 1000 users, current Jira Data Center returns at most 100. (Default: ``50``)
             accountId (Optional[str]): Atlassian account ID to search for (Jira Cloud)
 
         Returns:
@@ -4679,13 +4737,13 @@ class JIRA:
             params["accountId"] = accountId
         if username is not None:
             params["username"] = username
-        return self._fetch_pages(
-            User,
-            None,
+        return self._search_users(
             "user/assignable/multiProjectSearch",
             startAt,
             maxResults,
             params,
+            # An accountId matches one user at most, who is on the first page.
+            cloud_filters_pages=accountId is None,
         )
 
     def search_assignable_users_for_issues(
@@ -4712,7 +4770,7 @@ class JIRA:
             issueKey (Optional[str]): Filter returned users by this issue (expected if a result will be used to edit this issue)
             expand (Optional[Any]): Extra information to fetch inside each resource
             startAt (int): Index of the first user to return (Default: ``0``)
-            maxResults (int): maximum number of users to return. If maxResults evaluates as False, it will try to get all items in batches. (Default: ``50``)
+            maxResults (int): maximum number of users to return. If maxResults evaluates as False, it will try to get all items in batches. Jira Cloud only looks at the first 1000 users, current Jira Data Center returns at most 100. (Default: ``50``)
             query (Optional[str]): Search term. It can just be the email.
 
         Returns:
@@ -4734,13 +4792,12 @@ class JIRA:
         if expand is not None:
             params["expand"] = expand
 
-        return self._fetch_pages(
-            User,
-            None,
+        return self._search_users(
             "user/assignable/search",
             startAt,
             maxResults,
             params,
+            cloud_filters_pages=True,
         )
 
     # non-resource
@@ -4911,7 +4968,7 @@ class JIRA:
         Args:
             user (Optional[str]): a string to match usernames, name or email against.
             startAt (int): index of the first user to return.
-            maxResults (int): maximum number of users to return. If maxResults evaluates as False, it will try to get all items in batches.
+            maxResults (int): maximum number of users to return. If maxResults evaluates as False, it will try to get all items in batches. Jira Cloud only looks at the first 1000 matching users, Jira Data Center 10 returns at most 100.
             includeActive (bool): True to include active users in the results. (Default: ``True``)
             includeInactive (bool): True to include inactive users in the results. (Default: ``False``)
             query (Optional[str]): Search term. It can just be the email.
@@ -4929,7 +4986,7 @@ class JIRA:
             "includeInactive": includeInactive,
         }
 
-        return self._fetch_pages(User, None, "user/search", startAt, maxResults, params)
+        return self._search_users("user/search", startAt, maxResults, params)
 
     def search_allowed_users_for_issue(
         self,
@@ -4946,7 +5003,7 @@ class JIRA:
             issueKey (Optional[str]): find users with browse permission for this issue.
             projectKey (Optional[str]): find users with browse permission for this project.
             startAt (int): index of the first user to return. (Default: ``0``)
-            maxResults (int): maximum number of users to return. If maxResults evaluates as False, it will try to get all items in batches. (Default: ``50``)
+            maxResults (int): maximum number of users to return. If maxResults evaluates as False, it will try to get all items in batches. Jira Cloud only looks at the first 1000 users, current Jira Data Center returns at most 100. (Default: ``50``)
 
         Returns:
             ResultList
@@ -4956,8 +5013,12 @@ class JIRA:
             params["issueKey"] = issueKey
         if projectKey is not None:
             params["projectKey"] = projectKey
-        return self._fetch_pages(
-            User, None, "user/viewissue/search", startAt, maxResults, params
+        return self._search_users(
+            "user/viewissue/search",
+            startAt,
+            maxResults,
+            params,
+            cloud_filters_pages=True,
         )
 
     # Versions
